@@ -72,7 +72,7 @@ fun SetupScreen(modifier: Modifier = Modifier, vm: SetupViewModel = viewModel())
                     )
                 )
                 Text(
-                    "Depth Anything V2 · OpenGL ES 2.0 · Gyroscope",
+                    "Subject cutout · background fill · tilt motion",
                     style = MaterialTheme.typography.bodySmall.copy(color = Color(0xFFBBBBCC))
                 )
             }
@@ -118,6 +118,29 @@ fun SetupScreen(modifier: Modifier = Modifier, vm: SetupViewModel = viewModel())
                             Icon(Icons.Default.AddPhotoAlternate, null, tint = Color(0xFF9E86FF), modifier = Modifier.size(48.dp))
                             Text("Tap to choose a photo", color = Color(0xFF9E86FF), fontSize = 14.sp)
                         }
+                    }
+                }
+                if (settings.imagePath != null && !copying) {
+                    OutlinedButton(
+                        onClick = vm::openPositioning,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF9E86FF)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFD0BCFF))
+                    ) {
+                        Icon(Icons.Default.OpenWith, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Adjust position")
+                    }
+                    OutlinedButton(
+                        onClick = vm::openFixing,
+                        enabled = modelReady,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF9E86FF)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFD0BCFF))
+                    ) {
+                        Icon(Icons.Default.ContentCut, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Fix cutout")
                     }
                 }
             }
@@ -210,7 +233,7 @@ fun SetupScreen(modifier: Modifier = Modifier, vm: SetupViewModel = viewModel())
                 },
                 modifier = Modifier.fillMaxWidth().height(54.dp),
                 shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6650A4)),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6650A4), contentColor = Color.White),
                 enabled = canSet
             ) {
                 Icon(Icons.Default.Wallpaper, null, modifier = Modifier.size(20.dp))
@@ -239,7 +262,7 @@ private fun ModelStatusBanner(modelReady: Boolean) {
             Color(0xFF1A2E1A),
             Icons.Default.CheckCircle,
             Color(0xFF66BB6A),
-            "Model ready: ${DepthEstimator.MODEL_ASSET}"
+            "Ready. Pick a photo to cut out."
         )
     } else {
         listOf(

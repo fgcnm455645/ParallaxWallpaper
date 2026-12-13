@@ -1,8 +1,6 @@
 package com.example.parallaxwallpaper.wallpaper
 
-import android.app.WallpaperManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.HandlerThread
 import android.service.wallpaper.WallpaperService
@@ -10,156 +8,110 @@ import android.util.Log
 import android.view.SurfaceHolder
 import com.example.parallaxwallpaper.data.WallpaperPreferences
 import com.example.parallaxwallpaper.depth.DepthEstimator
+import com.example.parallaxwallpaper.depth.Scene
 import com.example.parallaxwallpaper.sensor.GyroscopeSmoother
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class ParallaxWallpaperService : WallpaperService() {
 
-    override fun onCreateEngine(): Engine = ParallaxEngine()
+    override fun onCreateEngine(): Engine = DepthEngine()
 
-    inner class ParallaxEngine : Engine() {
-
-        private val TAG = "ParallaxWallpaperEngine"
-
-        // Dedicated render thread – every GL call must happen here
+    inner class DepthEngine : Engine() {
+        // Every GL call and every field below up to `scope` is used on this thread only.
         private val renderThread = HandlerThread("ParallaxRender").apply { start() }
-        private val renderHandler = Handler(renderThread.looper)
+        private val render = Handler(renderThread.looper)
+        private val gl = ParallaxEngine()
+        private var ready = false
+        private var shown = false
+        private var fps = 60
+        private var loadedKey: String? = null
 
-        private val glEngine = com.example.parallaxwallpaper.wallpaper.ParallaxEngine()
+        private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         private val gyro by lazy { GyroscopeSmoother(this@ParallaxWallpaperService) }
         private val prefs by lazy { WallpaperPreferences(this@ParallaxWallpaperService) }
-
-        // Created lazily with the NNAPI flag loaded from prefs
-        private var depthEstimator: DepthEstimator? = null
-
-        private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-
-        private var surfaceReady = false
-        private var frameScheduled = false
-        private var targetFps = 60
-        private val frameDurationMs get() = 1000L / targetFps
-
-        // ── Surface callbacks ──────────────────────────────────────────────
+        private val frame = Runnable { drawFrame() }
 
         override fun onSurfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
             super.onSurfaceChanged(holder, format, w, h)
-            renderHandler.post {
-                if (!surfaceReady) {
-                    glEngine.init(holder.surface, w, h)
-                    surfaceReady = true
-                    loadWallpaperAsync()
-                } else {
-                    glEngine.onSurfaceChanged(w, h)
-                }
+            render.post {
+                if (ready) gl.onSurfaceChanged(w, h)
+                else { gl.init(holder.surface, w, h); ready = true; loadedKey = null; load() }
+                drawFrame()
             }
         }
 
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
+            // The surface is gone once this returns, so wait for GL to let go of it.
+            val done = CountDownLatch(1)
+            render.post {
+                render.removeCallbacks(frame)
+                if (ready) { ready = false; gl.release() }
+                done.countDown()
+            }
+            done.await(2, TimeUnit.SECONDS)
             super.onSurfaceDestroyed(holder)
-            surfaceReady = false
-            frameScheduled = false
-            renderHandler.post { glEngine.release() }
         }
-
-        // ── Visibility ─────────────────────────────────────────────────────
 
         override fun onVisibilityChanged(visible: Boolean) {
             super.onVisibilityChanged(visible)
-            if (visible) {
-                gyro.start()
-                scheduleFrame()
-            } else {
-                gyro.stop()
-                renderHandler.removeCallbacksAndMessages(null)
-                frameScheduled = false
+            if (visible) gyro.start() else gyro.stop()
+            render.post {
+                shown = visible
+                if (visible) load()   // picks up a new photo or changed settings
+                drawFrame()
             }
         }
 
-        // ── Image + depth loading ──────────────────────────────────────────
-
-        private fun loadWallpaperAsync() {
-            serviceScope.launch {
-                val settings = prefs.settingsFlow.first()
-                targetFps = settings.targetFps
-                glEngine.parallaxStrength = settings.parallaxStrength
-
-                val bitmap = loadSourceBitmap(settings.imagePath) ?: return@launch
-
-                // Upload raw image immediately so the wallpaper shows something
-                renderHandler.post { glEngine.uploadImage(bitmap) }
-
-                if (!DepthEstimator.isModelPresent(this@ParallaxWallpaperService)) {
-                    Log.w(TAG, "ONNX model not found – depth map unavailable")
-                    bitmap.recycle()
-                    return@launch
-                }
-
-                // Build estimator on the fly (respects current NNAPI setting)
-                depthEstimator?.close()
-                depthEstimator = DepthEstimator(
-                    this@ParallaxWallpaperService,
-                    useNnapi = settings.useNnapi
-                )
-
-                val depth = depthEstimator!!.estimate(bitmap)
-                renderHandler.post {
-                    glEngine.uploadDepth(depth, DepthEstimator.INPUT_SIZE, DepthEstimator.INPUT_SIZE)
-                    bitmap.recycle()
-                }
+        /** Reads settings and, if the photo changed, loads it and its layers. */
+        private fun load() {
+            scope.launch {
+                try {
+                    val s = prefs.settingsFlow.first()
+                    val path = s.imagePath ?: return@launch
+                    val key = "$path:${File(path).lastModified()}:${SceneLoader.cutoutStamp(this@ParallaxWallpaperService)}"
+                    render.post { gl.parallaxStrength = s.parallaxStrength; gl.framing = s.framing; fps = s.targetFps }
+                    render.post { if (ready && loadedKey != key) { loadedKey = key; loadPhoto(path, key, s.useNnapi) } }
+                } catch (e: Exception) { Log.e(TAG, "Loading settings failed", e) }
             }
         }
 
-        private fun loadSourceBitmap(path: String?): Bitmap? {
-            if (!path.isNullOrEmpty()) {
-                try { return BitmapFactory.decodeFile(path) }
-                catch (e: Exception) { Log.e(TAG, "Cannot load $path", e) }
-            }
-            return try {
-                val wm = WallpaperManager.getInstance(this@ParallaxWallpaperService)
-                wm.drawable?.let {
-                    val bmp = Bitmap.createBitmap(
-                        it.intrinsicWidth.coerceAtLeast(1080),
-                        it.intrinsicHeight.coerceAtLeast(1920),
-                        Bitmap.Config.ARGB_8888
-                    )
-                    android.graphics.Canvas(bmp).also { c ->
-                        it.setBounds(0, 0, bmp.width, bmp.height)
-                        it.draw(c)
+        private fun loadPhoto(path: String, key: String, nnapi: Boolean) {
+            scope.launch {
+                try {
+                    val photo: Bitmap = SceneLoader.loadPhoto(this@ParallaxWallpaperService, path) ?: return@launch
+                    render.post { if (ready && loadedKey == key) { gl.uploadImage(photo); drawFrame() } }
+                    if (DepthEstimator.isModelPresent(this@ParallaxWallpaperService)) {
+                        val scene: Scene = SceneLoader.loadScene(this@ParallaxWallpaperService, path, photo, nnapi)
+                        render.post { if (ready && loadedKey == key) { gl.uploadScene(scene); drawFrame() } }
                     }
-                    bmp
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Cannot load system wallpaper drawable", e)
-                null
+                    render.post { photo.recycle() }
+                } catch (e: Throwable) { Log.e(TAG, "Loading photo failed", e) }
             }
         }
 
-        // ── Render loop ────────────────────────────────────────────────────
-
-        private fun scheduleFrame() {
-            if (!frameScheduled) {
-                frameScheduled = true
-                renderHandler.postDelayed(::renderFrame, frameDurationMs)
-            }
+        private fun drawFrame() {
+            render.removeCallbacks(frame)
+            if (!ready) return
+            val t = gyro.currentTilt
+            gl.draw(t.x, t.y)
+            if (shown) render.postDelayed(frame, 1000L / fps)
         }
-
-        private fun renderFrame() {
-            frameScheduled = false
-            if (!surfaceReady || !isVisible) return
-            val tilt = gyro.currentTilt
-            glEngine.draw(tilt.x, tilt.y)
-            scheduleFrame()
-        }
-
-        // ── Cleanup ────────────────────────────────────────────────────────
 
         override fun onDestroy() {
             super.onDestroy()
-            serviceScope.cancel()
+            scope.cancel()
             gyro.stop()
             renderThread.quitSafely()
-            depthEstimator?.close()
         }
     }
+
+    private companion object { const val TAG = "ParallaxWallpaper" }
 }

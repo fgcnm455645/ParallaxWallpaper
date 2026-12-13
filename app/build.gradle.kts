@@ -10,7 +10,7 @@ android {
 
     defaultConfig {
         applicationId = "com.example.parallaxwallpaper"
-        minSdk = 27          // NNAPI requires API 27+
+        minSdk = 28          // ImageDecoder requires API 28+
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"

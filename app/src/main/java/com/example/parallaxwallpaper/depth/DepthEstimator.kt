@@ -5,120 +5,56 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Color
 import java.nio.FloatBuffer
+import kotlin.math.min
+import kotlin.math.roundToInt
 
-/**
- * Runs Depth Anything V2 ViT-S (quantized ONNX) from the tiefling project.
- *
- * Model: depthanythingv2-vits-dynamic-quant.onnx  (~26 MB, CPU/NNAPI)
- * Source: https://github.com/combatwombat/tiefling/tree/main/site/public/models
- *
- * Contract:
- *   Input  name  : "image"
- *   Input  shape : [1, 3, INPUT_SIZE, INPUT_SIZE]  float32  values in [0, 1]
- *   Input  layout: NCHW – all-R plane, all-G plane, all-B plane
- *   Output name  : "depth"
- *   Output shape : [1, INPUT_SIZE, INPUT_SIZE]  float32  (larger = farther)
- */
-class DepthEstimator(
-    context: Context,
-    useNnapi: Boolean = false,
-) : AutoCloseable {
+/** Depth Anything V2 ViT-S (quantised ONNX). Output is normalised to 0..1, where 1 = nearest. */
+class DepthEstimator(context: Context, useNnapi: Boolean = false) : AutoCloseable {
+
+    class Depth(val w: Int, val h: Int, val values: FloatArray)
 
     companion object {
         const val MODEL_ASSET = "depthanythingv2-vits-dynamic-quant.onnx"
-        const val INPUT_SIZE  = 518  // Depth Anything V2 native resolution
 
         fun isModelPresent(context: Context): Boolean =
             context.assets.list("")?.contains(MODEL_ASSET) == true
     }
 
-    private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
-    private val session: OrtSession
+    private val env = OrtEnvironment.getEnvironment()
+    private val session: OrtSession = OrtSession.SessionOptions().use { opts ->
+        opts.setIntraOpNumThreads(4)
+        if (useNnapi) try { opts.addNnapi() } catch (_: Exception) { /* fall back to CPU */ }
+        env.createSession(context.assets.open(MODEL_ASSET).use { it.readBytes() }, opts)
+    }
 
-    // Pre-allocated flat float array: [R plane | G plane | B plane]
-    private val inputBuf = FloatArray(3 * INPUT_SIZE * INPUT_SIZE)
+    fun estimate(bitmap: Bitmap): Depth {
+        // Keep the photo's shape; the model needs sides that are multiples of 14.
+        val scale = 518f / min(bitmap.width, bitmap.height)
+        val w = ((bitmap.width * scale / 14).roundToInt() * 14).coerceIn(518, 1036)
+        val h = ((bitmap.height * scale / 14).roundToInt() * 14).coerceIn(518, 1036)
+        val px = IntArray(w * h)
+        val small = Bitmap.createScaledBitmap(bitmap, w, h, true)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+        if (small !== bitmap) small.recycle()
 
-    // Normalized depth output, same length
-    val depthMap = FloatArray(INPUT_SIZE * INPUT_SIZE)
-
-    init {
-        val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(4)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            if (useNnapi) {
-                try { addNnapi() } catch (_: Exception) { /* not available – fall back to CPU */ }
-            }
+        val n = w * h
+        val input = FloatArray(3 * n)
+        for (i in 0 until n) {
+            input[i] = (((px[i] shr 16) and 255) / 255f - 0.485f) / 0.229f
+            input[n + i] = (((px[i] shr 8) and 255) / 255f - 0.456f) / 0.224f
+            input[2 * n + i] = ((px[i] and 255) / 255f - 0.406f) / 0.225f
         }
-        val modelBytes = context.assets.open(MODEL_ASSET).readBytes()
-        session = env.createSession(modelBytes, opts)
-    }
-
-    /**
-     * Returns a normalized FloatArray [INPUT_SIZE * INPUT_SIZE] where
-     * 0.0 = closest pixel, 1.0 = farthest pixel.
-     * NOT thread-safe – call from a single background thread.
-     */
-    fun estimate(bitmap: Bitmap): FloatArray {
-        val scaled = Bitmap.createScaledBitmap(bitmap, INPUT_SIZE, INPUT_SIZE, true)
-        fillInputBuffer(scaled)
-        if (scaled !== bitmap) scaled.recycle()
-
-        val inputTensor = OnnxTensor.createTensor(
-            env,
-            FloatBuffer.wrap(inputBuf),
-            longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
-        )
-
-        inputTensor.use {
-            val results = session.run(mapOf("image" to inputTensor))
-            results.use {
-                val depthTensor = results["depth"].get() as OnnxTensor
-                depthTensor.use {
-                    // Output shape [1, H, W] → batch dimension stripped
-                    val raw = depthTensor.value as Array<Array<FloatArray>>
-                    var idx = 0
-                    for (row in raw[0]) for (v in row) depthMap[idx++] = v
-                }
-            }
+        val out = FloatArray(n)
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(input), longArrayOf(1, 3, h.toLong(), w.toLong())).use { t ->
+            session.run(mapOf("image" to t)).use { (it["depth"].get() as OnnxTensor).floatBuffer.get(out) }
         }
-
-        normalizeInPlace(depthMap)
-        return depthMap
+        val sorted = out.sortedArray()
+        val lo = sorted[(n * 0.005f).toInt()]
+        val range = (sorted[(n * 0.995f).toInt()] - lo).coerceAtLeast(1e-5f)
+        for (i in out.indices) out[i] = ((out[i] - lo) / range).coerceIn(0f, 1f)
+        return Depth(w, h, out)
     }
 
-    /** Converts depth float array to a greyscale ARGB_8888 Bitmap for debug preview. */
-    fun depthToBitmap(): Bitmap {
-        val pixels = IntArray(INPUT_SIZE * INPUT_SIZE) { i ->
-            val v = (depthMap[i] * 255).toInt().coerceIn(0, 255)
-            Color.argb(255, v, v, v)
-        }
-        return Bitmap.createBitmap(pixels, INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888)
-    }
-
-    private fun fillInputBuffer(bitmap: Bitmap) {
-        val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
-        bitmap.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
-        val planeSize = INPUT_SIZE * INPUT_SIZE
-        for (i in pixels.indices) {
-            val px = pixels[i]
-            inputBuf[i]               = ((px shr 16) and 0xFF) / 255f  // R
-            inputBuf[planeSize + i]   = ((px shr  8) and 0xFF) / 255f  // G
-            inputBuf[2 * planeSize + i] = (px and 0xFF)          / 255f  // B
-        }
-    }
-
-    private fun normalizeInPlace(arr: FloatArray) {
-        var min = Float.MAX_VALUE
-        var max = -Float.MAX_VALUE
-        for (v in arr) { if (v < min) min = v; if (v > max) max = v }
-        val range = (max - min).coerceAtLeast(1e-5f)
-        for (i in arr.indices) arr[i] = (arr[i] - min) / range
-    }
-
-    override fun close() {
-        session.close()
-        env.close()
-    }
+    override fun close() = session.close()
 }
