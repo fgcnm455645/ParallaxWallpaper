@@ -9,6 +9,8 @@ import android.opengl.EGLSurface
 import android.opengl.GLES20
 import android.util.Log
 import android.view.Surface
+import com.example.parallaxwallpaper.data.Framing
+import com.example.parallaxwallpaper.depth.Scene
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -17,11 +19,6 @@ import java.nio.FloatBuffer
  * Manages the EGL context and OpenGL ES 2.0 rendering pipeline for the
  * parallax wallpaper effect.
  *
- * Rendering approach:
- *   - Full-screen quad with two textures: the source image and its depth map.
- *   - The fragment shader shifts each pixel's UV coordinates proportionally
- *     to its depth value and the current gyroscope tilt, making near objects
- *     move more than far objects (classic parallax).
  */
 class ParallaxEngine {
 
@@ -33,19 +30,21 @@ class ParallaxEngine {
     // ── GL objects ─────────────────────────────────────────────────────────
     private var program = 0
     private var quadVbo = 0
-    private val textures = IntArray(2)  // [0] = image, [1] = depth
+    private val textures = IntArray(4)  // photo, subject, background, depth
 
     // ── Uniform locations ──────────────────────────────────────────────────
-    private var uImageTexture = 0
-    private var uDepthTexture = 0
-    private var uParallaxOffset = 0
-    private var uParallaxStrength = 0
-    private var uAspectRatio = 0
+    private var uOffset = 0
+    private var uUvScale = 0
+    private var uCenter = 0
+    private var uLayered = 0
+    private var imageAspect = 1f
+    private var layered = false
 
     // ── State ──────────────────────────────────────────────────────────────
     private var surfaceWidth = 1
     private var surfaceHeight = 1
     var parallaxStrength: Float = 0.04f   // tuneable
+    var framing = Framing()
 
     companion object {
         private const val TAG = "ParallaxEngine"
@@ -70,25 +69,49 @@ class ParallaxEngine {
         """.trimIndent()
 
         /**
-         * Fragment shader: samples depth at current UV, offsets image UV by
-         * (1 - depth) * parallaxOffset * strength so near pixels shift more.
+         * Draws the background layer, then the subject cutout on top. Each layer
+         * slides by its own smooth depth, so the outline never tears.
          */
         private val FRAGMENT_SHADER = """
-            precision mediump float;
-            uniform sampler2D uImageTexture;
-            uniform sampler2D uDepthTexture;
-            uniform vec2      uParallaxOffset;
-            uniform float     uParallaxStrength;
-            varying vec2      vTexCoord;
+            precision highp float;
+            uniform sampler2D uPhoto;
+            uniform sampler2D uSubject;
+            uniform sampler2D uBackground;
+            uniform sampler2D uDepth;
+            uniform vec2  uOffset;
+            uniform vec2  uUvScale;
+            uniform vec2  uCenter;
+            uniform float uLayered;
+            varying vec2  vTexCoord;
+
+            // Bias picks the sharper mipmap; the default blends in a half-size copy.
+            vec3 photo(vec2 p) { return texture2D(uPhoto, p, -0.6).rgb; }
+
+            vec2 mirrorUv(vec2 p) { return 1.0 - abs(mod(p, 2.0) - 1.0); }
+
+            float depthAt(vec2 p, vec4 pick) { return dot(texture2D(uDepth, mirrorUv(p)), pick); }
+
+            vec2 slide(vec2 uv, vec4 pick) {
+                vec2 p = uv;
+                for (int i = 0; i < 4; i++) p = uv + uOffset * (depthAt(p, pick) - 0.5);
+                return mirrorUv(p);
+            }
 
             void main() {
-                float depth   = texture2D(uDepthTexture, vTexCoord).r;
-                // Near objects (low depth) shift the most
-                float layer   = 1.0 - depth;
-                vec2  shifted = vTexCoord + layer * uParallaxOffset * uParallaxStrength;
-                // Mirror-clamp to avoid black borders at edges
-                shifted = abs(mod(shifted, 2.0) - 1.0);
-                gl_FragColor  = texture2D(uImageTexture, shifted);
+                vec2 uv = (vTexCoord - 0.5) * uUvScale + uCenter;
+                if (uLayered < 0.5) { gl_FragColor = vec4(photo(uv), 1.0); return; }
+
+                const float HI = 65280.0 / 65535.0;
+                const float LO = 255.0 / 65535.0;
+                vec2 b = slide(uv, vec4(0.0, 0.0, HI, LO));
+                vec4 back = texture2D(uBackground, b);
+                vec3 backCol = mix(back.rgb, photo(b), smoothstep(0.6, 1.0, back.a));
+
+                vec2 f = slide(uv, vec4(HI, LO, 0.0, 0.0));
+                vec4 subj = texture2D(uSubject, f);
+                vec3 subjCol = mix(subj.rgb, photo(f), smoothstep(0.75, 0.97, subj.a));
+
+                gl_FragColor = vec4(mix(backCol, subjCol, subj.a), 1.0);
             }
         """.trimIndent()
     }
@@ -115,13 +138,14 @@ class ParallaxEngine {
     fun release() {
         if (program != 0) GLES20.glDeleteProgram(program)
         if (quadVbo != 0) GLES20.glDeleteBuffers(1, intArrayOf(quadVbo), 0)
-        GLES20.glDeleteTextures(2, textures, 0)
+        GLES20.glDeleteTextures(textures.size, textures, 0)
 
         EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
         EGL14.eglDestroySurface(eglDisplay, eglSurface)
         EGL14.eglDestroyContext(eglDisplay, eglContext)
         EGL14.eglTerminate(eglDisplay)
 
+        program = 0; quadVbo = 0; layered = false
         eglDisplay = EGL14.EGL_NO_DISPLAY
         eglContext = EGL14.EGL_NO_CONTEXT
         eglSurface = EGL14.EGL_NO_SURFACE
@@ -131,26 +155,26 @@ class ParallaxEngine {
 
     /** Upload source wallpaper image. Safe to call from the render thread. */
     fun uploadImage(bitmap: Bitmap) {
+        layered = false
+        imageAspect = bitmap.width.toFloat() / bitmap.height
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[0])
         android.opengl.GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
         GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D)
     }
 
-    /**
-     * Upload depth map as a luminance texture.
-     * [depth] is a FloatArray of size [w * h] normalized to [0, 1].
-     */
-    fun uploadDepth(depth: FloatArray, w: Int, h: Int) {
-        val buf = ByteBuffer.allocateDirect(w * h).apply {
-            for (v in depth) put((v * 255f).toInt().coerceIn(0, 255).toByte())
-            rewind()
+    fun uploadScene(scene: Scene) {
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        listOf(scene.fg, scene.bg, scene.depth).forEachIndexed { i, bytes ->
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[i + 1])
+            // No mipmaps: averaging would mix cutout colours with the hidden fill.
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, scene.w, scene.h, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE,
+                ByteBuffer.allocateDirect(bytes.size).put(bytes).apply { rewind() }
+            )
         }
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[1])
-        GLES20.glTexImage2D(
-            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
-            w, h, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, buf
-        )
-        GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D)
+        layered = true
     }
 
     // ── Render ─────────────────────────────────────────────────────────────
@@ -163,18 +187,20 @@ class ParallaxEngine {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glUseProgram(program)
 
-        // Bind textures
+        textures.forEachIndexed { i, tex ->
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + i)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
+        }
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[0])
-        GLES20.glUniform1i(uImageTexture, 0)
 
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[1])
-        GLES20.glUniform1i(uDepthTexture, 1)
-
-        // Uniforms
-        GLES20.glUniform2f(uParallaxOffset, tiltX, tiltY)
-        GLES20.glUniform1f(uParallaxStrength, parallaxStrength)
+        // gyro pitch (tiltX) moves vertically, roll (tiltY) moves horizontally
+        GLES20.glUniform2f(uOffset, -tiltY * parallaxStrength, -tiltX * parallaxStrength)
+        GLES20.glUniform1f(uLayered, if (layered) 1f else 0f)
+        val screen = surfaceWidth.toFloat() / surfaceHeight
+        val view = framing.clamped(imageAspect, screen)
+        val (spanX, spanY) = view.span(imageAspect, screen)
+        GLES20.glUniform2f(uUvScale, spanX, spanY)
+        GLES20.glUniform2f(uCenter, view.x, view.y)
 
         // Quad
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadVbo)
@@ -202,7 +228,7 @@ class ParallaxEngine {
         EGL14.eglInitialize(eglDisplay, null, 0, null, 0)
 
         val configAttribs = intArrayOf(
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_RENDERABLE_TYPE, 0x40 /* ES3: allows mipmaps on any image size */,
             EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
@@ -215,7 +241,7 @@ class ParallaxEngine {
         val numConfigs = IntArray(1)
         EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0)
 
-        val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+        val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
         eglContext = EGL14.eglCreateContext(
             eglDisplay, configs[0]!!, EGL14.EGL_NO_CONTEXT, contextAttribs, 0
         )
@@ -238,10 +264,14 @@ class ParallaxEngine {
         GLES20.glDeleteShader(vs)
         GLES20.glDeleteShader(fs)
 
-        uImageTexture   = GLES20.glGetUniformLocation(program, "uImageTexture")
-        uDepthTexture   = GLES20.glGetUniformLocation(program, "uDepthTexture")
-        uParallaxOffset = GLES20.glGetUniformLocation(program, "uParallaxOffset")
-        uParallaxStrength = GLES20.glGetUniformLocation(program, "uParallaxStrength")
+        uOffset = GLES20.glGetUniformLocation(program, "uOffset")
+        uUvScale = GLES20.glGetUniformLocation(program, "uUvScale")
+        uCenter = GLES20.glGetUniformLocation(program, "uCenter")
+        uLayered = GLES20.glGetUniformLocation(program, "uLayered")
+        GLES20.glUseProgram(program)
+        listOf("uPhoto", "uSubject", "uBackground", "uDepth").forEachIndexed { i, name ->
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, name), i)
+        }
     }
 
     private fun setupQuad() {
@@ -258,7 +288,7 @@ class ParallaxEngine {
     }
 
     private fun setupTextures() {
-        GLES20.glGenTextures(2, textures, 0)
+        GLES20.glGenTextures(textures.size, textures, 0)
         for (tex in textures) {
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_LINEAR)
